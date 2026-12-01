@@ -1,4 +1,4 @@
-from typing import Union
+from typing import Optional, Union
 
 import torch
 from e3nn import o3
@@ -54,11 +54,9 @@ class SphericalHarmonicEdgeAttrs(GraphModuleMixin, torch.nn.Module):
             self.irreps_edge_sh, edge_sh_normalize, edge_sh_normalization
         )
 
-    def forward(self, data: Batch) -> Batch:
-        # Compute the edge displacement vectors for a graph
-        #edge_vectors = data.pos[data.edge_index[0]] - data.pos[data.edge_index[1]]
-        edge_vectors = torch.index_select(data.pos, 0, data.edge_index[0]) - torch.index_select(
-            data.pos, 0, data.edge_index[1])
+    def forward(self, data: Batch, edge_vectors: Optional[torch.Tensor] = None) -> Batch:
+        if edge_vectors is None:
+            edge_vectors = data.pos[data.edge_index[0]] - data.pos[data.edge_index[1]]
         edge_sh = self.sh(edge_vectors)
         #data[self.out_field] = edge_sh #TODO check this
         setattr(data, self.out_field, edge_sh)
@@ -90,9 +88,12 @@ class RadialBasisEdgeEncoding(GraphModuleMixin, torch.nn.Module):
             },
         )
 
-    def forward(self, data: Batch) -> Batch:
+    def forward(self, data: Batch, edge_vectors: Optional[torch.Tensor] = None) -> Batch:
 
-        edge_length =  torch.pairwise_distance(data.pos[data.edge_index[0, :]], data.pos[data.edge_index[1, :]])
+        if edge_vectors is None:
+            edge_vectors = data.pos[data.edge_index[0]] - data.pos[data.edge_index[1]]
+        # Preserve pairwise_distance's epsilon convention used by the released weights.
+        edge_length = torch.linalg.vector_norm(edge_vectors + 1e-6, dim=-1)
         safe_min = 1e-6  # Small positive value
         edge_length = torch.clamp(edge_length, min=safe_min)
 
@@ -100,8 +101,6 @@ class RadialBasisEdgeEncoding(GraphModuleMixin, torch.nn.Module):
 
         #edge_length = getattr(data, "edge_distance")
         cutoff = self.cutoff(edge_length).unsqueeze(-1)
-        if torch.isnan(cutoff).any():
-            logger.warning("NaN in Radial Basis Cutoff!")
         cutoff = torch.nan_to_num(cutoff, nan=0.0)
         setattr(data, "edge_cutoff", cutoff)
         edge_length_embedded = self.basis(edge_length) * cutoff

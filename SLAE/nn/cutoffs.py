@@ -15,7 +15,10 @@ def cosine_cutoff(x: torch.Tensor, r_max: torch.Tensor, r_start_cos_ratio: float
     return 0.5 * (torch.cos((math.pi / (r_max - r_decay)) * (x - r_decay)) + 1.0)
 
 
-@torch.jit.script
+# Not torch.jit.script: the polynomial cancels to 0 at r_max, and TorchScript's fused kernel
+# (used after its profiling runs) rounds differently from the unfused first calls, so
+# `cutoff > 0` (Allegro's active edges) flipped for boundary edges between calls. That broke
+# activation checkpointing (recomputed edge sets differed) and made outputs call-dependent.
 def polynomial_cutoff_broadcasted(
     x: torch.Tensor, r_max: torch.Tensor, p: float = 6.0
 ) -> torch.Tensor:

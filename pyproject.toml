@@ -90,9 +90,8 @@ select = ["E", "F", "W", "I"]
 ignore = ["E501", "E741", "F403", "F405"]
 
 [tool.ruff.lint.per-file-ignores]
-# Inherited research internals are kept functionally byte-identical for this
-# release (only whitespace/import-order are auto-formatted). We therefore do not
-# enforce lint rules on them that would require logic edits -- e.g. a
+# Retain scoped lint exceptions for inherited research internals where a
+# mechanical cleanup could change checkpoint behavior -- e.g. a
 # load-bearing duplicate key in `RES_TYPE_MAP` the pretrained model relies on,
 # unused transform-registry imports, and an alternate decode path not used by
 # the default config.

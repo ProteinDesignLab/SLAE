@@ -46,6 +46,7 @@ class Allegro_Module(GraphModuleMixin, torch.nn.Module):
     _env_builder_w_index: List[int]
     _env_builder_n_irreps: int
     _input_pad: int
+    _uniform_cutoff: bool
 
     def __init__(
         self,
@@ -426,6 +427,7 @@ class Allegro_Module(GraphModuleMixin, torch.nn.Module):
         assert (
             self.per_layer_cutoffs.min() > 0
         ), "Per-layer cutoffs must be >0. To remove higher layers entirely, lower `num_layers`."
+        self._refresh_uniform_cutoff()
         self._latent_dim = self.final_latent.out_features   # TODO: check this, need larger than 1
         self.register_buffer("_zero", torch.as_tensor(0.0))
 
@@ -439,6 +441,17 @@ class Allegro_Module(GraphModuleMixin, torch.nn.Module):
 
 
     #def forward(self, data: AtomicDataDict.Type) -> AtomicDataDict.Type:
+    def _refresh_uniform_cutoff(self):
+        # Metadata only: refreshed at construction/load, never synchronized per forward.
+        cutoffs = self.per_layer_cutoffs.detach().cpu()
+        self._uniform_cutoff = bool((cutoffs == cutoffs[0]).all())
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict,
+                              missing_keys, unexpected_keys, error_msgs):
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict,
+                                     missing_keys, unexpected_keys, error_msgs)
+        self._refresh_uniform_cutoff()
+
     def forward(self, batch: Batch) -> Batch:
         """
         Returns the node embedding and graph embedding in a dictionary.
@@ -456,16 +469,11 @@ class Allegro_Module(GraphModuleMixin, torch.nn.Module):
         # one per layer
         # TODO check this
 
-        avg_num_neighbors = batch.avg_num_neighbors
-        env_sum_normalizations = torch.full(
-            (self.num_layers,),
-            float(avg_num_neighbors),
-            device=batch.edge_index.device,
-        ).rsqrt()
+        # Preserve detached FP32 normalization without extracting a CUDA scalar.
+        env_sum_normalizations = torch.as_tensor(
+            batch.avg_num_neighbors, device=batch.edge_index.device, dtype=torch.float32,
+        ).detach().rsqrt().expand(self.num_layers)
 
-
-
-        avg_num_neighbors = batch.avg_num_neighbors
         edge_center = batch.edge_index[0]
         edge_neighbor = batch.edge_index[1]
 
@@ -491,17 +499,6 @@ class Allegro_Module(GraphModuleMixin, torch.nn.Module):
         scalars = self._zero
         coefficient_old = scalars
         coefficient_new = scalars
-        # Initialize state
-        latents = torch.zeros(
-            (num_edges, self._latent_dim),
-            dtype=edge_attr.dtype,
-            device=edge_attr.device,
-        )
-        active_edges = torch.arange(
-            num_edges,
-            device=edge_attr.device,
-        )
-
         # For the first layer, we use the input invariants:
         # The center and neighbor invariants and edge invariants
         latent_inputs_to_cat = [
@@ -533,6 +530,87 @@ class Allegro_Module(GraphModuleMixin, torch.nn.Module):
             # impossible to make it past so it doesn't throw
             # "cutoff_coeffs_all is not defined in the false branch"
             assert False, "Invalid cutoff type"
+
+        if self._uniform_cutoff:
+            # Select once, then keep compact active-edge tensors through all layers.
+            # Keep distinct per-layer envelopes: sharing one changes cancellation in
+            # polynomial-cutoff coordinate gradients close to the radius boundary.
+            cutoff_coeffs = cutoff_coeffs_all[0]
+            active_edges = (cutoff_coeffs > 0).nonzero().squeeze(-1)
+            active_attr = edge_attr[active_edges]
+            active_centers = edge_center[active_edges]
+            features = active_attr
+            latent_inputs_to_cat = [x[active_edges] for x in latent_inputs_to_cat]
+            latents = self._zero
+            for latent, env_embed_mlp, env_linear, tp, linear in zip(
+                self.latents, self.env_embed_mlps, self.env_linears, self.tps, self.linears
+            ):
+                cutoff_col = cutoff_coeffs_all[layer_index][active_edges].unsqueeze(-1)
+                new_latents = cutoff_col * latent(torch.cat(latent_inputs_to_cat, dim=-1))
+                if self.latent_resnet and layer_index > 0:
+                    this_layer_update_coeff = layer_update_coefficients[layer_index - 1]
+                    coefficient_old = torch.rsqrt(this_layer_update_coeff.square() + 1)
+                    coefficient_new = this_layer_update_coeff * coefficient_old
+                    latents = coefficient_old * latents + coefficient_new * new_latents
+                else:
+                    latents = new_latents
+
+                weights = env_embed_mlp(latents)
+                w_index: int = 0
+                if self.embed_initial_edge and layer_index == 0:
+                    env_w = weights.narrow(-1, w_index, self._env_weighter.weight_numel)
+                    w_index += self._env_weighter.weight_numel
+                    features = self._env_weighter(features, env_w)
+
+                env_w = weights.narrow(-1, w_index, self._env_weighter.weight_numel)
+                w_index += self._env_weighter.weight_numel
+
+                local_env_per_edge = scatter(
+                    self._env_weighter(active_attr, env_w),
+                    active_centers,
+                    dim=0,
+                )
+                if env_sum_normalizations.ndim < 2:
+                    norm_const = env_sum_normalizations[layer_index]
+                else:
+                    norm_const = env_sum_normalizations[
+                        layer_index, batch.atom_types
+                    ].unsqueeze(-1)
+                local_env_per_edge = env_linear(local_env_per_edge * norm_const)
+                local_env_per_edge = local_env_per_edge[active_centers]
+
+                features = tp(features, local_env_per_edge)
+                scalars = features[:, :, : self._n_scalar_outs[layer_index]].reshape(
+                    features.shape[0], -1
+                )
+                features = linear(features)
+                latent_inputs_to_cat = [latents, scalars]
+                layer_index += 1
+
+            cutoff_col = cutoff_coeffs_all[layer_index][active_edges].unsqueeze(-1)
+            new_latents = cutoff_col * self.final_latent(torch.cat(latent_inputs_to_cat, dim=-1))
+            if self.latent_resnet:
+                this_layer_update_coeff = layer_update_coefficients[layer_index - 1]
+                coefficient_old = torch.rsqrt(this_layer_update_coeff.square() + 1)
+                coefficient_new = this_layer_update_coeff * coefficient_old
+                latents = coefficient_old * latents + coefficient_new * new_latents
+            else:
+                latents = new_latents
+            full_latents = latents.new_zeros((num_edges, self._latent_dim))
+            full_latents = full_latents.index_copy(0, active_edges, latents)
+            setattr(batch, self.latent_out_field, full_latents)
+            return batch
+
+        # Initialize state
+        latents = torch.zeros(
+            (num_edges, self._latent_dim),
+            dtype=edge_attr.dtype,
+            device=edge_attr.device,
+        )
+        active_edges = torch.arange(
+            num_edges,
+            device=edge_attr.device,
+        )
 
         # !!!! REMEMBER !!!! update final layer if update the code in main loop!!!
         # This goes through layer0, layer1, ..., layer_max-1

@@ -1,4 +1,3 @@
-import math
 from typing import Callable, Optional, Set, Union
 
 import torch
@@ -14,7 +13,7 @@ class EdgewiseEnergySum(GraphModuleMixin, torch.nn.Module):
     Includes optional per-species-pair edgewise energy scales.
     """
 
-    _factor: Optional[float]
+    _factor: Optional[torch.Tensor]
 
     def __init__(
         self,
@@ -49,7 +48,9 @@ class EdgewiseEnergySum(GraphModuleMixin, torch.nn.Module):
         self._factor = None
         avg_num_neighbors = batch.avg_num_neighbors
         if self.normalize_edge_energy_sum:
-            self._factor = 1.0 / math.sqrt(avg_num_neighbors)
+            self._factor = torch.as_tensor(
+                avg_num_neighbors, device=edge_center.device, dtype=torch.float64,
+            ).detach().rsqrt()
 
         #edge_eng = batch.edge_embed
         edge_eng = getattr(batch, self.field)
@@ -58,7 +59,7 @@ class EdgewiseEnergySum(GraphModuleMixin, torch.nn.Module):
         species = batch.atom_type.squeeze(-1) # shape (num_atoms, 1)
 
         atom_eng = scatter(src = edge_eng, index = edge_center, dim=0, dim_size=len(species), reduce=self.reduce)
-        factor: Optional[float] = self._factor  # torchscript hack for typing
+        factor: Optional[torch.Tensor] = self._factor  # torchscript hack for typing
         if factor is not None:
             atom_eng = atom_eng * factor
 

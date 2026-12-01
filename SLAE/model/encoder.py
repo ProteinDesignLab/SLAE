@@ -226,8 +226,9 @@ class ProteinEncoder(torch.nn.Module):
         setattr(batch, "avg_num_neighbors", avg_nn)
         # string together the layers
         batch = self.one_hot(batch)
-        batch = self.radial_basis(batch)
-        batch = self.spharm(batch)
+        edge_vectors = batch.pos[batch.edge_index[0]] - batch.pos[batch.edge_index[1]]
+        batch = self.radial_basis(batch, edge_vectors=edge_vectors)
+        batch = self.spharm(batch, edge_vectors=edge_vectors)
         #print(batch)
         batch = self.allegro(batch)
         batch = self.edge_eng(batch)

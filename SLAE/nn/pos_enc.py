@@ -15,16 +15,21 @@ def rotate_half(x):
 def apply_rotary_emb_batch(x, cos, sin):
     """
     x   : (B, L, H, D)
-    cos : (B, L, D/2)
-    sin : (B, L, D/2)
+    cos : (B, L, D/2) or pre-expanded (B, L, 1, D)
+    sin : (B, L, D/2) or pre-expanded (B, L, 1, D)
     """
-    ro_dim = cos.shape[-1] * 2
+    if cos.ndim == 3:
+        ro_dim = cos.shape[-1] * 2
+        cos = torch.cat((cos, cos), dim=-1).unsqueeze(2)
+        sin = torch.cat((sin, sin), dim=-1).unsqueeze(2)
+    else:
+        ro_dim = cos.shape[-1]
     assert ro_dim <= x.shape[-1], "headdim too small for requested RoPE dim"
-
-    # make cos/sin broadcastable to heads
-    cos = repeat(cos, "b l d -> b l 1 (2 d)")
-    sin = repeat(sin, "b l d -> b l 1 (2 d)")
-
+    if cos.dtype != x.dtype:
+        cos = cos.to(x.dtype)
+        sin = sin.to(x.dtype)
+    if ro_dim == x.shape[-1]:
+        return x * cos + rotate_half(x) * sin
     x_ro, x_pass = x[..., :ro_dim], x[..., ro_dim:]
     x_rot = x_ro * cos + rotate_half(x_ro) * sin
     return torch.cat((x_rot, x_pass), dim=-1)
@@ -289,7 +294,7 @@ class PositionalEmbedding(torch.nn.Module):
                 return one_hots.type(dtype)
 
             r_arange = torch.arange(2*self.rmax + 2, device = device)
-            rel_pos_onehot = onehot(adjusted_rel_pos, r_arange).squeeze()
+            rel_pos_onehot = onehot(adjusted_rel_pos, r_arange).squeeze(-2)
 
 
             rel_embedding = self.rel_embedding(rel_pos_onehot)

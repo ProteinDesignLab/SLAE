@@ -22,6 +22,8 @@ provides the pretrained autoencoder together with a small API for two tasks:
 - **Encode** — turn a protein structure into atom / residue / graph embeddings.
 - **Encode → Decode** — reconstruct all-atom coordinates from those embeddings.
 
+**2026-12-01 — [v0.1](CHANGELOG.md#v01):** Fixed attention masks and cutoff evaluation and reduced inference memory use and redundant computation while preserving compatibility with the released checkpoints.
+
 ---
 
 ## Table of Contents
@@ -188,8 +190,8 @@ python scripts/encode_decode_example.py \
     --out decoded_structure.pdb
 ```
 
-`encode_decode` returns a dict with `backbone_coords` `[B, N, 4, 3]`,
-`sidechain_coords` `[B, N, 33, 3]`, `atom_mask` `[B, N, 37]`, the combined
+`encode_decode` returns a dict with `backbone_coords` `[B, N, 3, 3]`,
+`sidechain_coords` `[B, N, 34, 3]`, `atom_mask` `[B, N, 37]`, the combined
 `allatom_coords` `[B, N, 37, 3]`, and `coords_per_sample` (a list of per-protein
 `[N_i, 37, 3]` tensors with invalid atoms masked, ready for `to_pdb`).
 

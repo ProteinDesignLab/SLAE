@@ -3,8 +3,8 @@ High-level inference API for the SLAE autoencoder.
 
 This module wraps the encoder/decoder loading and batching boilerplate so that
 loading a pretrained checkpoint and running encode / encode-decode takes a few
-lines. It does not change any model behavior -- it simply consolidates the logic
-that previously lived in the example scripts.
+lines. Coordinate reconstruction skips unused pairwise prediction heads while
+retaining the released encoder and decoder architecture.
 
 Typical usage::
 
@@ -171,8 +171,8 @@ def encode_decode(
     :param batch: A featurized PyG batch.
     :returns: Dict with:
 
-        - ``backbone_coords``  -- ``[B, N, 4, 3]``
-        - ``sidechain_coords`` -- ``[B, N, 33, 3]``
+        - ``backbone_coords``  -- ``[B, N, 3, 3]``
+        - ``sidechain_coords`` -- ``[B, N, 34, 3]``
         - ``atom_mask``        -- ``[B, N, 37]`` (bool)
         - ``allatom_coords``   -- ``[B, N, 37, 3]``, invalid atoms set to ``FILL``
         - ``coords_per_sample``-- list of ``[N_i, 37, 3]`` tensors (CPU), each
@@ -186,9 +186,9 @@ def encode_decode(
     lengths = torch.bincount(residue_batch, minlength=batch_size)  # [B]
 
     # Split per-sample then right-pad to [B, max_len, D].
+    lengths_list = lengths.tolist()
     seq_list, start = [], 0
-    for length in lengths:
-        n = int(length.item())
+    for n in lengths_list:
         seq_list.append(res_embedding[start:start + n])
         start += n
 
@@ -206,17 +206,18 @@ def encode_decode(
         mask,
         batch=batch.residue_batch,
         res_idx=batch.residue_id,
+        return_pairwise=False,
     )
 
-    bb = decoder_output["backbone_coords"]            # [B, N, 4, 3]
-    sc = decoder_output["sidechain_coords"]           # [B, N, 33, 3]
+    bb = decoder_output["backbone_coords"]            # [B, N, 3, 3]
+    sc = decoder_output["sidechain_coords"]           # [B, N, 34, 3]
     atom_mask = decoder_output["atom_mask"].bool()    # [B, N, 37]
     allatom = torch.cat([bb, sc], dim=2)              # [B, N, 37, 3]
+    allatom = allatom.masked_fill(~atom_mask.unsqueeze(-1), FILL)
 
     # Per-sample coordinates, cropped to residue count and masked to FILL.
     coords_per_sample: List[torch.Tensor] = []
-    for i in range(allatom.size(0)):
-        n = int(lengths[i].item())
+    for i, n in enumerate(lengths_list):
         coords = allatom[i, :n].detach().cpu()                  # [N_i, 37, 3]
         m = atom_mask[i, :n].detach().cpu().unsqueeze(-1)       # [N_i, 37, 1]
         coords = torch.where(m, coords, torch.full_like(coords, FILL))

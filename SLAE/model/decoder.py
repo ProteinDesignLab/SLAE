@@ -564,6 +564,7 @@ class AllAtomDecoder(nn.Module):
                 mask: torch.Tensor = None, # [batch_size, max_seq_len]
                 batch: torch.Tensor = None,
                 res_idx: torch.Tensor = None, # [batch_size, max_seq_len]
+                return_pairwise: bool = True,
                 ):
         # Basic input validation
         assert not torch.isnan(x).any(), "decoder input x contains NaN"
@@ -588,7 +589,8 @@ class AllAtomDecoder(nn.Module):
 
         B, L = mask.shape
 
-        res_idx = res_idx[valid_batch_indices.cpu()]
+        if res_idx is not None:
+            res_idx = res_idx[valid_batch_indices.to(res_idx.device)]
 
 
         # Project input if needed
@@ -597,6 +599,7 @@ class AllAtomDecoder(nn.Module):
 
 
 
+        chain_mask = None
         if self.res_idx_chainbreak and res_idx is not None:
             assert res_idx is not None, "res_idx is required for chainbreak prediction"
             # constuct chain mask using residue indices
@@ -610,7 +613,8 @@ class AllAtomDecoder(nn.Module):
             assert chain_mask.shape[1] == L and chain_mask.shape[2] == L, f"chain_mask shape {chain_mask.shape} does not match L {L}"
 
 
-        if not self.eng_after_tfm:
+        pred_eng = None
+        if return_pairwise and not self.eng_after_tfm:
             logger.info("Predicting energy BEFORE transformer stack!")
             pred_eng_feat = self.pairwise_energy_feat(x)
             assert pred_eng_feat.shape[-1] == self.pairwise_dim, f"pred_eng_feat shape {pred_eng_feat.shape} does not match pairwise_dim {self.pairwise_dim}"
@@ -627,15 +631,18 @@ class AllAtomDecoder(nn.Module):
             pairwise_mask=chain_mask if self.res_idx_chainbreak else None,
             pairwise_repr=None,
             res_idx=res_idx,
+            return_hiddens=False,
         ) # x [batch_size, max_seq_len, d_model]
 
-        pairwise_logits = self.pairwise_classification_head(x)
+        pairwise_logits = None
+        if return_pairwise:
+            pairwise_logits = self.pairwise_classification_head(x)
 
-        if self.eng_after_tfm:
-            #logger.info("Predicting energy AFTER transformer stack!")
-            pred_eng_feat = self.pairwise_energy_feat(x)
-            assert pred_eng_feat.shape[-1] == self.pairwise_dim, f"pred_eng_feat shape {pred_eng_feat.shape} does not match pairwise_dim {self.pairwise_dim}"
-            pred_eng, _ = self.energy_head(pred_eng_feat)
+            if self.eng_after_tfm:
+                #logger.info("Predicting energy AFTER transformer stack!")
+                pred_eng_feat = self.pairwise_energy_feat(x)
+                assert pred_eng_feat.shape[-1] == self.pairwise_dim, f"pred_eng_feat shape {pred_eng_feat.shape} does not match pairwise_dim {self.pairwise_dim}"
+                pred_eng, _ = self.energy_head(pred_eng_feat)
 
 
         x_valid_res_flat = x[mask.bool()]
@@ -713,17 +720,21 @@ class AllAtomDecoder(nn.Module):
         bb_pred_out = torch.zeros((B_old, max_len, 3, 3), device=device)
         atom_mask_out = torch.zeros((B_old, max_len, 37), device=device)
         sidechain_coords_out = torch.zeros((B_old, max_len, 34, 3), device=device)
-        pred_eng_out = torch.zeros((B_old, max_len, max_len, 3), device=device)
-        dist_pair_logits_out = torch.zeros((B_old, max_len, max_len, 64), device=device)
-        contact_logits_out = torch.zeros((B_old, max_len, max_len, 2), device=device)
-
-        # Fill in the valid batch indices
         bb_pred_out[valid_batch_indices] = bb_pred
         atom_mask_out[valid_batch_indices] = atom_mask
         sidechain_coords_out[valid_batch_indices] = sidechain_coords
-        pred_eng_out[valid_batch_indices] = pred_eng
-        dist_pair_logits_out[valid_batch_indices] = pairwise_logits[:, :, :, 2:]
-        contact_logits_out[valid_batch_indices] = pairwise_logits[:, :, :, :2]
+
+        if return_pairwise:
+            pred_eng_out = torch.zeros((B_old, max_len, max_len, 3), device=device)
+            dist_pair_logits_out = torch.zeros((B_old, max_len, max_len, 64), device=device)
+            contact_logits_out = torch.zeros((B_old, max_len, max_len, 2), device=device)
+            pred_eng_out[valid_batch_indices] = pred_eng
+            dist_pair_logits_out[valid_batch_indices] = pairwise_logits[:, :, :, 2:]
+            contact_logits_out[valid_batch_indices] = pairwise_logits[:, :, :, :2]
+        else:
+            pred_eng_out = None
+            dist_pair_logits_out = None
+            contact_logits_out = None
 
         # Return only the essential outputs
         return {

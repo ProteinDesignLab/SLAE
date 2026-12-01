@@ -4,11 +4,15 @@ Skips when the Git LFS checkpoint has not been pulled (the tracked file is then
 just a small LFS pointer, not real weights).
 """
 
+import os
 from pathlib import Path
 
 import pytest
 
-CKPT = Path(__file__).resolve().parents[1] / "checkpoints" / "autoencoder.ckpt"
+CKPT = Path(os.environ.get(
+    "SLAE_TEST_CHECKPOINT",
+    Path(__file__).resolve().parents[1] / "checkpoints" / "autoencoder.ckpt",
+))
 
 
 def _is_real_checkpoint(path: Path) -> bool:
